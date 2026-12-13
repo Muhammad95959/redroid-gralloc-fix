@@ -34,8 +34,7 @@ env_file="$repo_dir/docker/versions/$version.env"
 # shellcheck source=/dev/null
 . "$env_file"
 
-for required in ANDROID_VERSION BASE_IMAGE BASE_REF PLATFORMS PATCH_TARGET \
-                PATCH_OFFSET PATCH_FROM PATCH_TO IMAGE TAGS; do
+for required in ANDROID_VERSION BASE_IMAGE BASE_REF PLATFORMS PATCHES IMAGE TAGS; do
     [ -n "${!required:-}" ] || { echo "ERROR: $required unset in $env_file" >&2; exit 2; }
 done
 
@@ -57,6 +56,12 @@ else
     DOCKER=(docker)
 fi
 
+# Let a login stored in the user's config be used when docker needs sudo, without
+# copying credentials into /root/.docker.
+if [ -n "${DOCKER_CONFIG:-}" ] && [ "${DOCKER[0]}" = sudo ]; then
+    DOCKER+=(--config "$DOCKER_CONFIG")
+fi
+
 tag_args=()
 tag_list=""
 for tag in $TAGS; do
@@ -70,7 +75,9 @@ output=(--load)
 echo "version:   $version"
 echo "base:      $BASE_IMAGE"
 echo "platform:  $PLATFORMS"
-echo "patch:     $PATCH_TARGET @ $PATCH_OFFSET $PATCH_FROM -> $PATCH_TO"
+for spec in $PATCHES; do
+    echo "patch:     $spec"
+done
 printf 'tags:\n%s' "$tag_list"
 echo "output:    ${output[*]}"
 
@@ -80,10 +87,7 @@ echo "output:    ${output[*]}"
     --build-arg "BASE_IMAGE=$BASE_IMAGE" \
     --build-arg "ANDROID_VERSION=$ANDROID_VERSION" \
     --build-arg "BASE_REF=$BASE_REF" \
-    --build-arg "PATCH_TARGET=$PATCH_TARGET" \
-    --build-arg "PATCH_OFFSET=$PATCH_OFFSET" \
-    --build-arg "PATCH_FROM=$PATCH_FROM" \
-    --build-arg "PATCH_TO=$PATCH_TO" \
+    --build-arg "PATCHES=$PATCHES" \
     --label "org.opencontainers.image.version=$ANDROID_VERSION" \
     --label "org.opencontainers.image.revision=$(git -C "$repo_dir" rev-parse HEAD 2>/dev/null || echo unknown)" \
     "${tag_args[@]}" \

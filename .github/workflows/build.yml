@@ -19,7 +19,7 @@ on:
 
 env:
   # New Android versions go here once their offset is verified.
-  DEFAULT_VERSIONS: '["redroid-15"]'
+  DEFAULT_VERSIONS: '["redroid-15", "redroid-16"]'
 
 jobs:
   resolve:
@@ -55,33 +55,57 @@ jobs:
       - name: Build synthetic base image
         run: |
           set -euo pipefail
-          . docker/versions/redroid-15.env
-          mkdir -p vendor/lib64/hw
-          python3 - "$PATCH_OFFSET" "$PATCH_FROM" <<'PY'
-          import sys
-          offset, old = int(sys.argv[1], 16), bytes.fromhex(sys.argv[2])
-          data = bytearray(b"\0" * (offset + 0x1000))
-          data[offset:offset + len(old)] = old
-          open("vendor/lib64/hw/gralloc.gbm.so", "wb").write(data)
-          PY
-          printf 'FROM scratch\nCOPY vendor /vendor\n' > Dockerfile.fake
+          # One dummy library per patched target, PATCH_FROM planted at OFFSET.
+          for env_file in docker/versions/*.env; do
+            . "$env_file"
+            for spec in $PATCHES; do
+              target=${spec%@*}
+              rest=${spec#*@}
+              offset=${rest%%:*}
+              bytes=${rest#*:}
+              from=${bytes%%>*}
+              mkdir -p ".$(dirname "$target")"
+              python3 -c 'import sys; t,o,h = sys.argv[1], int(sys.argv[2], 16), bytes.fromhex(sys.argv[3]); d = bytearray(o + 4096); d[o:o + len(h)] = h; open(t.lstrip("/"), "wb").write(d)' \
+                "$target" "$offset" "$from"
+            done
+          done
+          { echo "FROM scratch"
+            for dir in vendor system; do
+              [ -d "$dir" ] && echo "COPY $dir /$dir"
+            done
+          } > Dockerfile.fake
           docker buildx build --load -t redroid-smoke-base:local -f Dockerfile.fake .
 
-      - name: Build patched image on top of it
-        run: BASE_IMAGE=redroid-smoke-base:local scripts/build.sh redroid-15
+      - name: Build patched images on top of it
+        run: |
+          set -euo pipefail
+          for env_file in docker/versions/*.env; do
+            version=$(basename "$env_file" .env)
+            BASE_IMAGE=redroid-smoke-base:local scripts/build.sh "$version"
+          done
 
       - name: Assert the bytes actually changed
         run: |
           set -euo pipefail
-          . docker/versions/redroid-15.env
-          read -r tag _ <<<"$TAGS"
-          docker create --name smoke "$IMAGE:$tag" /init >/dev/null
-          docker cp smoke:"$PATCH_TARGET" patched.so
-          docker rm -f smoke >/dev/null
-          got=$(dd if=patched.so bs=1 skip=$((PATCH_OFFSET)) count=$((${#PATCH_TO} / 2)) \
-                | od -An -tx1 | tr -d ' \n')
-          echo "found: $got"
-          [ "$got" = "$PATCH_TO" ]
+          for env_file in docker/versions/*.env; do
+            . "$env_file"
+            read -r tag _ <<<"$TAGS"
+            echo "== $IMAGE:$tag"
+            docker create --name smoke "$IMAGE:$tag" /init >/dev/null
+            for spec in $PATCHES; do
+              target=${spec%@*}
+              rest=${spec#*@}
+              offset=${rest%%:*}
+              bytes=${rest#*:}
+              to=${bytes#*>}
+              docker cp "smoke:$target" patched.bin
+              got=$(dd if=patched.bin bs=1 skip=$((offset)) count=$((${#to} / 2)) \
+                    | od -An -tx1 | tr -d ' \n')
+              echo "$target @ $offset: $got"
+              [ "$got" = "$to" ]
+            done
+            docker rm -f smoke >/dev/null
+          done
 
   build:
     needs: resolve

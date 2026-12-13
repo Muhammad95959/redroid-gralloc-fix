@@ -2,7 +2,7 @@
 
 Republished [redroid](https://github.com/remote-android/redroid-doc) images with a
 two-byte patch that fixes the `gralloc.gbm.so` SIGFPE (integer divide-by-zero)
-crash on Android 15.
+crash on Android 15 and Android 16.
 
 - Upstream issue: [remote-android/redroid-doc#930](https://github.com/remote-android/redroid-doc/issues/930)
 - Symptom: a hard crash / restart loop as soon as anything allocates a graphic
@@ -10,10 +10,13 @@ crash on Android 15.
 - Cause: the bpp lookup in `gralloc_gbm_bo_create` returns `0` for those formats,
   which then gets used as a divisor.
 - Fix: patch the bpp value inline — `0x57d2: 31 c9` (`mov ecx, 0`) becomes
-  `b1 04` (`mov cl, 4`) on the amd64 build of `15.0.0-250627`.
+  `b1 04` (`mov cl, 4`) on the amd64 builds of `15.0.0-250627` and
+  `16.0.0-250627` (those two libraries are byte-identical, same sha256).
 
-Nothing else about the image is changed: same base, same entrypoint, same
-Android version. The patch is the only difference.
+The Android 15 image changes nothing else: same base, same entrypoint, same
+Android version. The Android 16 image carries one extra three-byte patch,
+because stock 16 does not boot on mainline kernels at all — see
+[Android 16 also needs the ashmem fix](#android-16-also-needs-the-ashmem-fix).
 
 ## Usage
 
@@ -61,16 +64,15 @@ env file supplies them:
 |---|---|
 | `BASE_REF` / `BASE_DIGEST` | upstream tag and the single-platform digest it is pinned to |
 | `PLATFORMS` | build platform (`linux/amd64` today) |
-| `PATCH_TARGET` | file inside the image to patch |
-| `PATCH_OFFSET` / `PATCH_FROM` / `PATCH_TO` | byte offset, expected bytes, replacement bytes |
+| `PATCHES` | space-separated `TARGET@OFFSET:FROM>TO` patch specs |
 | `TAGS` | every image tag to publish for this version |
 
-`docker/patch-in-place.sh` does the work in the build: it reads the bytes at
-`PATCH_OFFSET`, and
+`docker/patch-in-place.sh` does the work in the build: for every spec it reads
+the bytes at `OFFSET`, and
 
-- equal to `PATCH_TO` → already patched, no-op;
-- equal to `PATCH_FROM` → writes `PATCH_TO` with `dd` in place (inode, mode and
-  SELinux label preserved) and re-reads to verify;
+- equal to `TO` → already patched, no-op;
+- equal to `FROM` → writes `TO` with `dd` in place (inode, mode and SELinux
+  label preserved) and re-reads to verify;
 - anything else → **build fails** and prints the bytes it actually found.
 
 Getting there took one non-obvious step: a redroid image is a *bare Android
@@ -88,13 +90,15 @@ build, CI goes red instead of publishing an image with a stale offset.
 ## Verifying an image
 
 ```bash
-cid=$(docker create muhammad95959/redroid:15.0.0-gralloc)
+cid=$(docker create muhammad95959/redroid:16.0.0-gralloc)
 docker cp "$cid:/vendor/lib64/hw/gralloc.gbm.so" /tmp/gralloc.gbm.so
+docker cp "$cid:/system/lib64/libcutils.so" /tmp/libcutils.so
 docker rm "$cid"
-od -An -tx1 -j 0x57d2 -N2 /tmp/gralloc.gbm.so    # expect: b1 04
+od -An -tx1 -j 0x57d2 -N2 /tmp/gralloc.gbm.so     # expect: b1 04
+od -An -tx1 -j 0xd5b0 -N3 /tmp/libcutils.so       # expect: b0 01 c3 (16 only)
 
 docker inspect --format '{{index .Config.Labels "redroid.patch"}}' \
-  muhammad95959/redroid:15.0.0-gralloc
+  muhammad95959/redroid:16.0.0-gralloc
 ```
 
 There is deliberately no `docker run --entrypoint sh` trick here: the image is a
@@ -110,36 +114,79 @@ already-running container, no rebuild needed:
 scripts/patch-redroid-gralloc.sh -c redroid15   # patch + apply, then restart it
 ```
 
-Useful while iterating; the image build above is the reproducible path. This is a
-copy of the script kept in `~/Scripts` — symlink one to the other if you want a
-single source of truth.
+Useful while iterating; the image build above is the reproducible path. This repo's
+copy is the only one — the old `~/Scripts` duplicate was retired once the published
+images made hot-patching a fallback rather than the way you run redroid.
 
-## Adding Android 16 (or any new version)
+## Android 16 also needs the ashmem fix
 
-1. Copy the version file: `cp docker/versions/redroid-15.env docker/versions/redroid-16.env`.
-   `redroid-16.env` already exists as a filled-in starting point.
-2. Update `ANDROID_VERSION`, `BASE_REF`, `BASE_DIGEST` (get the per-arch digest from
-   `docker buildx imagetools inspect redroid/redroid:16.0.0-250627`), `TAGS`.
-3. Re-verify the offset/bytes — the same offset will *not* hold across builds:
+Android 16 changed how `libcutils` picks its shared-memory backend: it uses
+memfd for ashmem only if the kernel answers ashmem's ioctls on a memfd (an
+Android Common Kernel patch), and otherwise falls back to `/dev/ashmem`, which
+mainline kernels dropped in 5.18. On a mainline kernel (Arch, Fedora, Ubuntu
+generic, …) stock redroid 16 therefore never reaches a usable UI:
+
+```
+*** FATAL EXCEPTION IN SYSTEM PROCESS: main
+java.lang.RuntimeException: Failed to create ashmem: No such file or directory
+```
+
+Android 15 has no such gate, which is why `15.0.0-gralloc` boots on the same
+host unchanged.
+
+Forcing the memfd branch on fixes it: `0xd5b0` is the static initializer behind
+`has_memfd_support()`, and every inlined copy of the check calls it and caches
+its return value in `.bss`. Returning `1` early —
+
+```
+0xd5b0: 55 48 89   push %rbp; mov %rsp,%rbp   (prologue)
+     -> b0 01 c3   mov $1,%al; ret
+```
+
+— makes libcutils use memfd unconditionally. memfd itself is available on every
+kernel since 3.17 and is the backend Android 15 already uses, so this changes
+nothing on kernels where 16 did boot, and it is *not* a kernel patch: the
+published image is still a userspace-only change to the same pinned base.
+
+Verified on a 7.3 mainline kernel: stock 16 dies with SIGFPE
+(`FPE_INTDIV`, `rcx=0`) in
+`/vendor/bin/hw/android.hardware.graphics.allocator@2.0-service` even with the
+ashmem fix applied; the published 16 image boots in ~12 s, composes at
+1080x2400, and logs zero `SIGFPE` / `Fatal signal` entries.
+
+## Adding a new version
+
+1. Copy a version file: `cp docker/versions/redroid-16.env docker/versions/redroid-17.env`
+   and fill in `ANDROID_VERSION`, `BASE_REF`, `BASE_DIGEST` (get the per-arch digest
+   from `docker buildx imagetools inspect redroid/redroid:<tag>`), `PATCHES`, `TAGS`.
+2. Re-verify every offset — they do *not* carry across builds:
    ```bash
-   docker create --name probe redroid/redroid:16.0.0-250627
+   docker create --name probe redroid/redroid:17.0.0-<date>
    docker cp probe:/vendor/lib64/hw/gralloc.gbm.so ./gralloc.gbm.so
    docker rm probe
    objdump -d gralloc.gbm.so | less    # locate the bpp divide in gralloc_gbm_bo_create
    ```
-   Or just run `scripts/build.sh redroid-16 --load`: a wrong offset fails fast and
+   Or just run `scripts/build.sh redroid-17 --load`: a wrong offset fails fast and
    prints the bytes at that location, which is often enough to find the real one.
-   If 16 no longer crashes at all, delete the file instead — don't patch blindly.
-4. Only once it builds and boots: add `"redroid-16"` to `DEFAULT_VERSIONS` in
-   `.github/workflows/build.yml`.
-5. `scripts/build.sh redroid-16`, boot it, confirm no SIGFPE under `logcat`, push.
+   If the new version no longer crashes at all, drop that spec from `PATCHES` —
+   don't patch blindly.
+3. Only once it builds and boots: add `"redroid-17"` to `DEFAULT_VERSIONS` in
+   `.github/workflows/build.yml` — the `smoke` job already covers every file in
+   `docker/versions/`.
+4. `scripts/build.sh redroid-17`, boot it, confirm no SIGFPE under `logcat`, push.
 
 ## Caveats
 
-- **Architecture.** `0x57d2` is from the amd64 build. Publishing one tag for both
-  amd64 and arm64 would ship the wrong thing on arm64. For arm64, add a separate
-  `redroid-15-arm64.env` with its own verified offset, `PLATFORMS=linux/arm64`
-  and `-arm64` tags, then join the two into a manifest list if you want one tag.
+- **Architecture.** Both offsets are from the amd64 builds. Publishing one tag
+  for both amd64 and arm64 would ship the wrong thing on arm64. For arm64, add a
+  separate `redroid-16-arm64.env` with its own verified offsets,
+  `PLATFORMS=linux/arm64` and `-arm64` tags, then join the two into a manifest
+  list if you want one tag.
+- **memfd is forced on 16.** The image ignores `androidboot.use_memfd=0`: on a
+  kernel that still has `/dev/ashmem`, 16 uses memfd too. That is the backend
+  Android 15 already uses, but if a vendor blob insists on ashmem *ioctls* on
+  those fds it will break; the LD_PRELOAD shims in the holtdroid project exist
+  for exactly that case.
 - **Offset drift.** Any upstream rebuild can move the bytes. The digest pin plus
   the failing build guard against silently unpatched output.
 - **Weekly CI run** rebuilds against the pinned base to catch drift and report it
