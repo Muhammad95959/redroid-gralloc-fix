@@ -45,7 +45,12 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # driver: docker, not the default docker-container one: the synthetic base
+      # is built into the local image store, and a container driver would try to
+      # pull "redroid-smoke-base:local" from Docker Hub instead of using it.
       - uses: docker/setup-buildx-action@v3
+        with:
+          driver: docker
 
       - name: Build synthetic base image
         run: |
