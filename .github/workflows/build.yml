@@ -1,0 +1,98 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docker/**"
+      - "scripts/build.sh"
+      - ".github/workflows/build.yml"
+  schedule:
+    # Weekly re-build against the pinned base: if the digest or the patched
+    # bytes ever shift, this run fails instead of silently shipping.
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version env to build (e.g. redroid-15). Blank builds DEFAULT_VERSIONS.'
+        required: false
+
+env:
+  # New Android versions go here once their offset is verified.
+  DEFAULT_VERSIONS: '["redroid-15"]'
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      versions: ${{ steps.pick.outputs.versions }}
+    steps:
+      - id: pick
+        env:
+          REQUESTED: ${{ inputs.version }}
+        run: |
+          if [ -z "$REQUESTED" ]; then
+            echo "versions=$DEFAULT_VERSIONS" >> "$GITHUB_OUTPUT"
+          else
+            echo "versions=$(jq -cn --arg v "$REQUESTED" '[$v]')" >> "$GITHUB_OUTPUT"
+          fi
+
+  smoke:
+    # Validates the Dockerfile + patch script against a synthetic base image, so
+    # a broken tag/offset is caught in seconds instead of after a 900 MB pull.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build synthetic base image
+        run: |
+          set -euo pipefail
+          . docker/versions/redroid-15.env
+          mkdir -p vendor/lib64/hw
+          python3 - "$PATCH_OFFSET" "$PATCH_FROM" <<'PY'
+          import sys
+          offset, old = int(sys.argv[1], 16), bytes.fromhex(sys.argv[2])
+          data = bytearray(b"\0" * (offset + 0x1000))
+          data[offset:offset + len(old)] = old
+          open("vendor/lib64/hw/gralloc.gbm.so", "wb").write(data)
+          PY
+          printf 'FROM busybox\nCOPY vendor /vendor\n' > Dockerfile.fake
+          docker buildx build --load -t redroid-smoke-base:local -f Dockerfile.fake .
+
+      - name: Build patched image on top of it
+        run: BASE_IMAGE=redroid-smoke-base:local scripts/build.sh redroid-15
+
+      - name: Assert the bytes actually changed
+        run: |
+          set -euo pipefail
+          . docker/versions/redroid-15.env
+          read -r tag _ <<<"$TAGS"
+          docker create --name smoke "$IMAGE:$tag" >/dev/null
+          docker cp smoke:"$PATCH_TARGET" patched.so
+          docker rm -f smoke >/dev/null
+          got=$(dd if=patched.so bs=1 skip=$((PATCH_OFFSET)) count=$((${#PATCH_TO} / 2)) \
+                | od -An -tx1 | tr -d ' \n')
+          echo "found: $got"
+          [ "$got" = "$PATCH_TO" ]
+
+  build:
+    needs: resolve
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(needs.resolve.outputs.versions) }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push ${{ matrix.version }}
+        run: scripts/build.sh "${{ matrix.version }}" --push
