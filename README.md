@@ -73,18 +73,33 @@ env file supplies them:
   SELinux label preserved) and re-reads to verify;
 - anything else → **build fails** and prints the bytes it actually found.
 
+Getting there took one non-obvious step: a redroid image is a *bare Android
+rootfs* — one squashed layer, no `Env`, and crucially no `/bin/sh`, so a plain
+`RUN` cannot execute anything. The build therefore bind-mounts a statically
+linked busybox (`busybox:1.38.0-musl`; the default `busybox` flavour is dynamic)
+for that one step, installs its applets into a throwaway `PATH` dir, patches,
+and deletes everything again. Nothing is added to the image and nothing is
+assumed about what upstream ships — including `TMPDIR`, which is why the temp
+bytes file is written next to the target instead of via `mktemp`.
+
 That last branch is the point of the whole design: when upstream ships a new
 build, CI goes red instead of publishing an image with a stale offset.
 
 ## Verifying an image
 
 ```bash
-docker run --rm --entrypoint sh muhammad95959/redroid:15.0.0-gralloc -c \
-  'od -An -tx1 -j 0x57d2 -N2 /vendor/lib64/hw/gralloc.gbm.so'   # expect: b1 04
+cid=$(docker create muhammad95959/redroid:15.0.0-gralloc)
+docker cp "$cid:/vendor/lib64/hw/gralloc.gbm.so" /tmp/gralloc.gbm.so
+docker rm "$cid"
+od -An -tx1 -j 0x57d2 -N2 /tmp/gralloc.gbm.so    # expect: b1 04
 
 docker inspect --format '{{index .Config.Labels "redroid.patch"}}' \
   muhammad95959/redroid:15.0.0-gralloc
 ```
+
+There is deliberately no `docker run --entrypoint sh` trick here: the image is a
+bare Android rootfs with no `/bin/sh`, and `/system/bin/sh` is not on the default
+`PATH` either.
 
 ## Hot-patching a running container
 

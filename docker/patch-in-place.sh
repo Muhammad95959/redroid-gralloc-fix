@@ -1,6 +1,11 @@
 #!/bin/sh
 # Apply one in-place byte patch to a file inside the image being built.
 #
+# Invoked from the Dockerfile as `busybox sh patch-in-place.sh`: a redroid image
+# is a bare Android rootfs with no /bin/sh, so it cannot run this directly, and
+# this script must not assume anything else is present either (no /tmp, no
+# TMPDIR, no python, no coreutils beyond what busybox provides).
+#
 # Environment (injected from Dockerfile ARGs):
 #   PATCH_TARGET  absolute path of the file to patch
 #   PATCH_OFFSET  0x-prefixed byte offset
@@ -49,7 +54,7 @@ if [ "$current" != "$PATCH_FROM" ]; then
     exit 1
 fi
 
-patch_bytes=$(mktemp)
+patch_bytes="$PATCH_TARGET.patchbytes"
 for pair in $(printf '%s' "$PATCH_TO" | fold -w2); do
     printf "\\$(printf '%03o' $((0x$pair)))" >> "$patch_bytes"
 done

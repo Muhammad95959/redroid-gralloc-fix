@@ -38,8 +38,9 @@ jobs:
           fi
 
   smoke:
-    # Validates the Dockerfile + patch script against a synthetic base image, so
-    # a broken tag/offset is caught in seconds instead of after a 900 MB pull.
+    # Validates the Dockerfile + patch script against a shell-less synthetic base
+    # (a bare rootfs, like redroid itself), so a broken offset is caught in
+    # seconds instead of after a 900 MB pull.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -58,7 +59,7 @@ jobs:
           data[offset:offset + len(old)] = old
           open("vendor/lib64/hw/gralloc.gbm.so", "wb").write(data)
           PY
-          printf 'FROM busybox\nCOPY vendor /vendor\n' > Dockerfile.fake
+          printf 'FROM scratch\nCOPY vendor /vendor\n' > Dockerfile.fake
           docker buildx build --load -t redroid-smoke-base:local -f Dockerfile.fake .
 
       - name: Build patched image on top of it
@@ -69,7 +70,7 @@ jobs:
           set -euo pipefail
           . docker/versions/redroid-15.env
           read -r tag _ <<<"$TAGS"
-          docker create --name smoke "$IMAGE:$tag" >/dev/null
+          docker create --name smoke "$IMAGE:$tag" /init >/dev/null
           docker cp smoke:"$PATCH_TARGET" patched.so
           docker rm -f smoke >/dev/null
           got=$(dd if=patched.so bs=1 skip=$((PATCH_OFFSET)) count=$((${#PATCH_TO} / 2)) \
